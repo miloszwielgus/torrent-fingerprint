@@ -1,0 +1,12 @@
+__pycache__/
+*.py[cod]
+*.egg-info/
+dist/
+build/
+.venv/
+venv/
+*.torrent
+features.json
+clusters.json
+*.csv
+.DS_Store
