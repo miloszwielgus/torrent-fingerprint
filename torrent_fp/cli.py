@@ -106,13 +106,22 @@ def ingest(directory: str, output: str, recursive: bool, labels: str | None) -> 
 
 @main.command('cluster')
 @click.argument('features_file', type=click.Path(exists=True))
-@click.option('--min-cluster-size', default=2, show_default=True)
-@click.option('--min-samples', default=None, type=int)
+@click.option('--min-cluster-size', default=2, show_default=True,
+              help='Min points to form a cluster.')
+@click.option('--min-samples', default=None, type=int,
+              help='Conservatism; defaults to min-cluster-size. Higher = more noise.')
+@click.option('--epsilon', default=0.0, show_default=True, type=float,
+              help='Merge clusters within this cosine distance. 0=strict, 0.5=loose.')
+@click.option('--method', default='eom', show_default=True,
+              type=click.Choice(['eom', 'leaf']),
+              help='eom=variable-density (default), leaf=smallest stable clusters.')
 @click.option('--output', '-o', default=None, help='Save cluster labels to JSON.')
 def cluster_cmd(
     features_file: str,
     min_cluster_size: int,
     min_samples: int | None,
+    epsilon: float,
+    method: str,
     output: str | None,
 ) -> None:
     """Cluster the corpus into uploader signatures."""
@@ -129,7 +138,8 @@ def cluster_cmd(
     matrix, _ = build_matrix(features_list, idf)
 
     console.print('Running HDBSCAN…')
-    result = cluster(matrix, min_cluster_size=min_cluster_size, min_samples=min_samples)
+    result = cluster(matrix, min_cluster_size=min_cluster_size,
+                     min_samples=min_samples, epsilon=epsilon, method=method)
 
     rec_objs = [_RecordView(r) for r in records]
     print_cluster_report(rec_objs, result.labels, features_list, idf, result.n_clusters, result.n_noise)
@@ -280,14 +290,24 @@ def fetch_labels(
 @click.option('--labels', '-l', required=True, type=click.Path(exists=True),
               help='labels.json ({info_hash: uploader}) from fetch-labels.')
 @click.option('--min-cluster-size', default=2, show_default=True)
-def validate(features_file: str, labels: str, min_cluster_size: int) -> None:
+@click.option('--min-samples', default=None, type=int)
+@click.option('--epsilon', default=0.0, show_default=True, type=float)
+@click.option('--method', default='eom', show_default=True,
+              type=click.Choice(['eom', 'leaf']))
+def validate(
+    features_file: str,
+    labels: str,
+    min_cluster_size: int,
+    min_samples: int | None,
+    epsilon: float,
+    method: str,
+) -> None:
     """Compare cluster assignments against ground-truth uploader labels (ARI / AMI)."""
     from sklearn.metrics import adjusted_rand_score, adjusted_mutual_info_score
 
     records, features_list = _load_features(features_file)
     label_map: dict[str, str] = json.loads(Path(labels).read_text())
 
-    # restrict to labeled records only
     labeled_pairs = [
         (r, f) for r, f in zip(records, features_list)
         if r['info_hash'] in label_map
@@ -307,7 +327,8 @@ def validate(features_file: str, labels: str, min_cluster_size: int) -> None:
 
     idf = compute_idf(labeled_features)
     matrix, _ = build_matrix(labeled_features, idf)
-    result = cluster(matrix, min_cluster_size=min_cluster_size)
+    result = cluster(matrix, min_cluster_size=min_cluster_size,
+                     min_samples=min_samples, epsilon=epsilon, method=method)
     pred_int = result.labels.tolist()
 
     ari = adjusted_rand_score(true_int, pred_int)
@@ -343,6 +364,103 @@ def validate(features_file: str, labels: str, min_cluster_size: int) -> None:
         t.add_row(uploader, str(len(idxs)), dom_label, f'{purity:.0%}')
 
     console.print(t)
+
+
+# ── tune ──────────────────────────────────────────────────────────────────────
+
+@main.command()
+@click.argument('features_file', type=click.Path(exists=True))
+@click.option('--labels', '-l', default=None, type=click.Path(exists=True),
+              help='labels.json for ARI/AMI scoring. Without it, shows cluster counts only.')
+@click.option('--min-cluster-sizes', default='2,3,5', show_default=True,
+              help='Comma-separated values to sweep.')
+@click.option('--epsilons', default='0.0,0.1,0.2,0.3,0.4,0.5', show_default=True,
+              help='Comma-separated epsilon values to sweep.')
+@click.option('--method', default='eom', show_default=True,
+              type=click.Choice(['eom', 'leaf']))
+def tune(
+    features_file: str,
+    labels: str | None,
+    min_cluster_sizes: str,
+    epsilons: str,
+    method: str,
+) -> None:
+    """Sweep hyperparameters and show cluster count (+ ARI if labels provided).
+
+    \b
+    Example:
+      torrent-fp tune features.json --labels labels.json
+      torrent-fp tune features.json --epsilons "0.0,0.2,0.4,0.6,0.8"
+    """
+    from sklearn.metrics import adjusted_rand_score, adjusted_mutual_info_score
+
+    records, features_list = _load_features(features_file)
+    idf = compute_idf(features_list)
+    matrix, _ = build_matrix(features_list, idf)
+
+    label_map: dict[str, str] = {}
+    true_int: list[int] = []
+    labeled_idx: list[int] = []
+    labeled_matrix = matrix
+
+    if labels:
+        label_map = json.loads(Path(labels).read_text())
+        labeled_pairs = [(i, r) for i, r in enumerate(records) if r['info_hash'] in label_map]
+        if len(labeled_pairs) < 4:
+            console.print('[red]Not enough labeled records for scoring.[/red]')
+            sys.exit(1)
+        labeled_idx = [i for i, _ in labeled_pairs]
+        labeled_matrix = matrix[labeled_idx]
+        true_strs = [label_map[records[i]['info_hash']] for i in labeled_idx]
+        unique = sorted(set(true_strs))
+        lmap = {l: j for j, l in enumerate(unique)}
+        true_int = [lmap[s] for s in true_strs]
+        console.print(f'Scoring against {len(unique)} true groups, {len(labeled_idx)} labeled torrents\n')
+
+    mcs_vals = [int(x.strip()) for x in min_cluster_sizes.split(',')]
+    eps_vals  = [float(x.strip()) for x in epsilons.split(',')]
+
+    has_labels = bool(label_map)
+    t = Table(box=box.SIMPLE, show_header=True, header_style='bold')
+    t.add_column('min_cluster_size', justify='right')
+    t.add_column('epsilon', justify='right')
+    t.add_column('clusters', justify='right')
+    t.add_column('noise', justify='right')
+    if has_labels:
+        t.add_column('ARI', justify='right')
+        t.add_column('AMI', justify='right')
+
+    best_ari, best_row = -1.0, None
+
+    for mcs in mcs_vals:
+        for eps in eps_vals:
+            r = cluster(labeled_matrix if has_labels else matrix,
+                        min_cluster_size=mcs, epsilon=eps, method=method)
+            row = [str(mcs), f'{eps:.2f}', str(r.n_clusters), str(r.n_noise)]
+
+            if has_labels:
+                ari = adjusted_rand_score(true_int, r.labels.tolist())
+                ami = adjusted_mutual_info_score(true_int, r.labels.tolist())
+                row += [f'{ari:+.3f}', f'{ami:+.3f}']
+                if ari > best_ari:
+                    best_ari = ari
+                    best_row = (mcs, eps, r.n_clusters, r.n_noise, ari, ami)
+
+            t.add_row(*row)
+
+    console.print(t)
+
+    if best_row:
+        mcs, eps, nc, nn, ari, ami = best_row
+        console.print(
+            f'\n[bold green]Best ARI {ari:+.3f}[/bold green]  '
+            f'→  --min-cluster-size {mcs} --epsilon {eps:.2f}  '
+            f'({nc} clusters, {nn} noise)'
+        )
+        console.print(
+            f'\n  torrent-fp cluster {features_file} '
+            f'--min-cluster-size {mcs} --epsilon {eps:.2f}'
+        )
 
 
 # ── helpers ───────────────────────────────────────────────────────────────────
