@@ -13,6 +13,9 @@ dependencies = [
     "scikit-learn>=1.3",
 ]
 
+[project.optional-dependencies]
+labels = ["internetarchive>=3.0"]
+
 [project.scripts]
 torrent-fp = "torrent_fp.cli:main"
 
