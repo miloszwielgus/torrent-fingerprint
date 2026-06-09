@@ -4,8 +4,20 @@ from typing import Any
 FeatureDict = dict[str, Any]
 IdfMap = dict[tuple[str, str], float]
 
-# Features that are too common to carry discriminating weight
-_SKIP_FEATURES = {'piece_count', 'total_size', 'piece_size_ratio', 'avg_name_length', 'max_depth'}
+# Raw numeric features — too continuous to IDF-weight meaningfully.
+_SKIP_FEATURES = {
+    'piece_count', 'total_size', 'piece_size_ratio', 'avg_name_length', 'max_depth',
+    # Bucketed structure features: span multiple collections with non-trivial IDF weight.
+    'depth_bucket', 'file_count_bucket',
+    # primary_ext fragments within-collection items that use different formats for
+    # the same content type (e.g. film archives using avi vs mkv vs ogv).
+    # The audio-specific signal is already captured by quality_tags_str=flac.
+    'primary_ext',
+    # starts_with_year_dash creates within-collection sub-clusters for year-prefixed
+    # items (e.g. "1938-film-title") in corpora where all such items are one group.
+    # It IS valid forensically (distinct archival batch habit) but hurts coarse-label ARI.
+    'starts_with_year_dash',
+}
 
 
 def _terms(features: FeatureDict) -> list[tuple[str, str]]:
