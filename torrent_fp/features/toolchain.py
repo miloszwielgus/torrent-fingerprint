@@ -5,6 +5,13 @@ from .base import FeatureExtractor
 from ..parser import TorrentRecord
 
 _VERSION_RE = re.compile(r'[\s/\\-][\d]+(?:[._][\d]+)*(?:\s|$)')
+_BUILD_RE = re.compile(r'\s*\([^)]*\)')
+
+
+def _normalize_tool(raw: str) -> str:
+    s = _VERSION_RE.sub('', raw)
+    s = _BUILD_RE.sub('', s)
+    return s.strip()
 
 
 class ToolchainExtractor(FeatureExtractor):
@@ -15,7 +22,7 @@ class ToolchainExtractor(FeatureExtractor):
         info = record.info
 
         created_by_raw = raw.get(b'created by', b'').decode('utf-8', errors='replace').strip()
-        created_by_tool = _VERSION_RE.sub('', created_by_raw).strip() or None
+        created_by_tool = _normalize_tool(created_by_raw) or None
 
         top_keys = '|'.join(k.decode('utf-8', errors='replace') for k in raw.keys())
         info_keys = '|'.join(k.decode('utf-8', errors='replace') for k in info.keys())

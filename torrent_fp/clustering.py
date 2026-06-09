@@ -27,6 +27,7 @@ def cluster(
         min_cluster_size=min_cluster_size,
         min_samples=min_samples,
         metric='precomputed',
+        copy=True,
     )
     clusterer.fit(dist)
 
