@@ -7,7 +7,7 @@ from rich.table import Table
 from rich.panel import Panel
 from rich import box
 
-from .weighting import IdfMap, featurize
+from .weighting import IdfMap, featurize, term_weight
 
 console = Console()
 
@@ -23,12 +23,13 @@ def _top_signals(features_list: list[dict], idf: IdfMap, top_n: int = 5) -> list
     for term, count in term_count.items():
         coverage = count / n
         if coverage >= 0.5:
+            w = term_weight(term, idf)
             signals.append({
                 'feature': term[0],
                 'value': term[1],
-                'weight': round(idf.get(term, 0.0), 3),
+                'weight': round(w, 3),
                 'coverage': round(coverage, 2),
-                'score': round(idf.get(term, 0.0) * coverage, 3),
+                'score': round(w * coverage, 3),
             })
     signals.sort(key=lambda x: -x['score'])
     return signals[:top_n]

@@ -2,7 +2,7 @@ import numpy as np
 from sklearn.metrics.pairwise import cosine_similarity
 from sklearn.preprocessing import normalize
 
-from .weighting import FeatureDict, IdfMap, compute_idf, featurize
+from .weighting import FeatureDict, IdfMap, compute_idf, featurize, term_weight
 
 
 def build_matrix(
@@ -56,11 +56,11 @@ def explain_pair(
     vec_b = featurize(features_b, idf)
 
     rows = []
-    for term in sorted(set(vec_a) | set(vec_b), key=lambda t: -idf.get(t, 0)):
+    for term in sorted(set(vec_a) | set(vec_b), key=lambda t: -term_weight(t, idf)):
         rows.append({
             'feature': term[0],
             'value': term[1],
-            'weight': round(idf.get(term, 0), 3),
+            'weight': round(term_weight(term, idf), 3),
             'in_a': term in vec_a,
             'in_b': term in vec_b,
             'match': term in vec_a and term in vec_b,

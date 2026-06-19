@@ -26,6 +26,11 @@ _DIGITS_UNDERSCORE_RE = re.compile(r'^\d{3,}_')
 _YEAR_DASH_RE = re.compile(r'^\d{4}-[a-zA-Z]')
 _ABBREV_NUM_RE = re.compile(r'^[A-Z]{2,6}\d')
 
+# CRC32 checksum in brackets, e.g. "[ED2A1CE7]" — a strong fansub/anime tell.
+_CRC_TAG_RE = re.compile(r'[\[(][0-9A-Fa-f]{8}[\])]')
+_SAMPLE_DIRS = {'sample', 'proof'}
+_SUBS_DIRS = {'subs', 'subtitles', 'subtitle'}
+
 
 class NamingExtractor(FeatureExtractor):
     name = "naming"
@@ -57,6 +62,10 @@ class NamingExtractor(FeatureExtractor):
 
         file_count = len(files) if files else (1 if top_name else 0)
 
+        # scene-style packaging subdirectories (Sample/, Subs/)
+        dir_parts = {p.lower() for f in files for p in
+                     [x.decode('utf-8', errors='replace') for x in f.get(b'path', [])[:-1]]} if files else set()
+
         return {
             'separator': _detect_separator(top_name),
             'case_style': _detect_case(top_name),
@@ -76,7 +85,29 @@ class NamingExtractor(FeatureExtractor):
             'starts_with_abbrev': bool(_ABBREV_NUM_RE.match(top_name)),
             # content type inferred from file extensions
             'primary_ext': _primary_content_ext(names),
+            # richer inner-zone *habit* signals — packager-style-invariant, low
+            # cardinality, survive on re-indexed / magnet sources. (Content-correlated
+            # variants like a full name skeleton or piece-count bucket were tested and
+            # dropped: they fragment publishers who release heterogeneous products.)
+            'has_crc_tag': bool(_CRC_TAG_RE.search(top_name)),
+            'has_sample_dir': bool(dir_parts & _SAMPLE_DIRS),
+            'has_subs_dir': bool(dir_parts & _SUBS_DIRS),
+            'group_tag_style': _group_tag_style(top_name),
         }
+
+
+def _group_tag_style(name: str) -> str:
+    """Where the packager puts its group tag — a content-invariant style habit."""
+    if not name:
+        return 'none'
+    if re.match(r'^\[[^\]]+\]', name):
+        return 'bracket_prefix'      # [Group] Title …   (fansub style)
+    body = re.sub(r'\.[a-z0-9]{1,4}$', '', name, flags=re.I)
+    if re.search(r'-[A-Za-z0-9]{2,}$', body):
+        return 'dash_suffix'         # …x264-GROUP        (scene style)
+    return 'none'
+
+
 
 
 def _detect_separator(name: str) -> str:
