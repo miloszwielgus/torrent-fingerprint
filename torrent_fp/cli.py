@@ -9,6 +9,7 @@ import numpy as np
 from rich.console import Console
 from rich.progress import track
 from rich.table import Table
+from rich.panel import Panel
 from rich import box
 
 from .parser import parse_torrent, TorrentRecord
@@ -272,6 +273,300 @@ def fetch_labels(
         paths = fetch_uploader_torrents(uploader, out_dir, limit=limit)
         console.print(f'  {uploader}: {len(paths)} torrents')
         total += len(paths)
+
+    console.print('\nBuilding labels index…')
+    labels = build_labels(out_dir)
+    Path(labels_out).write_text(json.dumps(labels, indent=2))
+
+    console.print(f'\n[green]Done.[/green] {total} torrents, {len(labels)} labeled entries → {labels_out}')
+    console.print('\n[bold]Next steps:[/bold]')
+    console.print(f'  torrent-fp ingest {output} --labels {labels_out}')
+    console.print(f'  torrent-fp validate features.json --labels {labels_out}')
+
+
+# ── triage ────────────────────────────────────────────────────────────────────
+
+@main.command()
+@click.argument('features_file', type=click.Path(exists=True))
+@click.option('--min-cluster-size', default=2, show_default=True)
+@click.option('--epsilon', default=0.4, show_default=True, type=float,
+              help='Merge packaging signatures within this cosine distance.')
+def triage(features_file: str, min_cluster_size: int, epsilon: float) -> None:
+    """First-pass triage of a single-content corpus (all torrents of one work).
+
+    Collapses byte-identical re-posts, then groups the rest into distinct
+    packaging signatures so an investigator can see how many separate packagers
+    are actually behind the torrents and which are the candidate originals.
+    """
+    from collections import Counter
+    from .provenance import classify_provenance, apply_provenance_filter, reliability_note
+    from .reports import _top_signals
+
+    records, features_list = _load_features(features_file)
+
+    # 1. collapse byte-identical torrents (same info-hash re-posted everywhere)
+    seen: dict[str, list] = {}
+    dup_total = 0
+    for r, f in zip(records, features_list):
+        h = r['info_hash']
+        if h in seen:
+            seen[h][2] += 1
+            dup_total += 1
+        else:
+            seen[h] = [r, f, 1]
+    drecs = [v[0] for v in seen.values()]
+    dfeats = [v[1] for v in seen.values()]
+    dcopies = [v[2] for v in seen.values()]
+
+    provs = [classify_provenance(f) for f in dfeats]
+    prov_counts = Counter(provs)
+
+    console.print(Panel(
+        f'[bold]{len(records)}[/bold] torrents  →  '
+        f'[bold]{len(drecs)}[/bold] distinct info-hashes  '
+        f'([dim]{dup_total} byte-identical re-posts collapsed[/dim])',
+        title='Triage', box=box.ROUNDED))
+
+    # provenance reliability summary
+    prov_str = '  '.join(f'{k}:{v}' for k, v in prov_counts.most_common())
+    console.print(f'  provenance: {prov_str}')
+    usable = sum(v for k, v in prov_counts.items() if k != 'rehost')
+    if prov_counts.get('rehost'):
+        console.print(f'  [yellow]⚠ {prov_counts["rehost"]} content-rehosted — no original-packager signal; excluded from grouping.[/yellow]')
+    if usable < 2:
+        console.print('\n[red]Too few torrents carry a usable fingerprint to group.[/red]')
+        return
+
+    # 2. group the rest by packaging signature (provenance-aware features)
+    keep = [i for i, p in enumerate(provs) if p != 'rehost']
+    kfeats = [dfeats[i] for i in keep]
+    filtered = apply_provenance_filter(kfeats)
+    idf = compute_idf(filtered)
+    matrix, _ = build_matrix(filtered, idf)
+    result = cluster(matrix, min_cluster_size=min_cluster_size, epsilon=epsilon)
+    labels = result.labels
+
+    groups: dict[int, list[int]] = defaultdict(list)
+    for local_i, lab in enumerate(labels):
+        groups[int(lab)].append(keep[local_i])
+
+    # each cluster is one signature; each noise point is its own unique signature
+    n_signatures = result.n_clusters + result.n_noise
+    console.print(f'\n[bold]{n_signatures} distinct packaging signatures[/bold] '
+                  f'({result.n_clusters} shared, {result.n_noise} unique/singleton)\n')
+
+    def _sig_rows(idxs: list[int]):
+        feats_sub = [dfeats[i] for i in idxs]
+        sigs = _top_signals(apply_provenance_filter(feats_sub), idf, top_n=4)
+        return ', '.join(f'{s["feature"]}={s["value"]}' for s in sigs if s['weight'] > 0)
+
+    t = Table(box=box.SIMPLE, show_header=True, header_style='bold')
+    t.add_column('Signature'); t.add_column('Torrents', justify='right')
+    t.add_column('Re-posts', justify='right'); t.add_column('Provenance', style='dim')
+    t.add_column('Distinctive features', style='dim'); t.add_column('Sample', style='dim')
+
+    sig_id = 0
+    ordered = sorted((g for g in groups if g != -1), key=lambda g: -len(groups[g]))
+    singletons = groups.get(-1, [])
+    for g in ordered:
+        idxs = groups[g]
+        reposts = sum(dcopies[i] for i in idxs) - len(idxs)
+        pv = '/'.join(sorted({provs[i] for i in idxs}))
+        t.add_row(f'#{sig_id}', str(len(idxs)), str(reposts), pv,
+                  _sig_rows(idxs)[:46], drecs[idxs[0]]['name'][:30])
+        sig_id += 1
+    for i in singletons:
+        reposts = dcopies[i] - 1
+        t.add_row(f'#{sig_id} [yellow]·[/yellow]', '1', str(reposts), provs[i],
+                  _sig_rows([i])[:46], drecs[i]['name'][:30])
+        sig_id += 1
+    console.print(t)
+    if singletons:
+        console.print('\n  [dim]· singleton = unique fingerprint = candidate original packager (prioritize).[/dim]')
+
+
+# ── attribute ─────────────────────────────────────────────────────────────────
+
+@main.command()
+@click.argument('queries', nargs=-1, required=True, type=click.Path(exists=True))
+@click.option('--reference', '-r', required=True, type=click.Path(exists=True),
+              help='Ingested features.json of LABELED reference torrents (ingest --labels).')
+@click.option('--top', default=5, show_default=True, help='Candidate uploaders to show.')
+@click.option('--calibrate', is_flag=True, default=False,
+              help='Fit a same-uploader probability to the reference corpus and show it.')
+def attribute(queries: tuple[str, ...], reference: str, top: int, calibrate: bool) -> None:
+    """Rank which known uploader each query .torrent most likely came from.
+
+    The reference corpus must be a features.json produced by `ingest --labels`.
+    Matching is provenance-aware: a query obtained from a re-indexing site or a
+    magnet link is compared on info-dict features only, and the reliability of
+    the result is reported.
+
+    \b
+    Example:
+      torrent-fp attribute suspect.torrent -r reference_features.json
+    """
+    from .attribution import attribute as run_attribute, fit_calibrator
+
+    records, features_list = _load_features(reference)
+    ref = [(f, r['label'], r['name']) for r, f in zip(records, features_list) if r.get('label')]
+    if len(ref) < 2:
+        console.print('[red]Reference corpus has fewer than 2 labeled torrents.[/red]')
+        sys.exit(1)
+    ref_features = [f for f, _, _ in ref]
+    ref_labels = [l for _, l, _ in ref]
+    ref_names = [n for _, _, n in ref]
+    n_uploaders = len(set(ref_labels))
+    console.print(f'Reference: {len(ref)} torrents, {n_uploaders} known uploaders\n')
+
+    calibrator = None
+    if calibrate:
+        calibrator = fit_calibrator(ref_features, ref_labels)
+        if calibrator is None:
+            console.print('[yellow]Could not calibrate (insufficient signal); showing scores only.[/yellow]')
+
+    _verdict_colour = {'strong': 'green', 'possible': 'yellow', 'weak': 'red', 'none': 'dim'}
+
+    for q in queries:
+        rec = parse_torrent(q)
+        feats = extract_all(rec)
+        res = run_attribute(feats, ref_features, ref_labels, ref_names, top_n=top, calibrator=calibrator)
+
+        console.print(f'[bold]{rec.name}[/bold]')
+        prov_colour = 'green' if res['provenance'] == 'original' else (
+            'red' if res['provenance'] == 'rehost' else 'yellow')
+        console.print(f'  provenance: [{prov_colour}]{res["provenance"]}[/{prov_colour}]'
+                      f'  — {res["reliability"]}')
+        if not res['candidates']:
+            console.print('  [red]No usable fingerprint — cannot attribute.[/red]\n')
+            continue
+        console.print(f'  [dim]zones compared: {", ".join(res["zones_used"])}[/dim]')
+
+        t = Table(box=box.SIMPLE, show_header=True, header_style='bold')
+        t.add_column('Uploader'); t.add_column('Score', justify='right')
+        t.add_column('Distinctive', justify='right')
+        if calibrator is not None:
+            t.add_column('P(same)', justify='right')
+        t.add_column('Verdict'); t.add_column('Nearest reference', style='dim')
+        for c in res['candidates']:
+            col = _verdict_colour.get(c['verdict'], 'white')
+            row = [c['uploader'], f'{c["score"]:.3f}', str(c['distinctive_matches'])]
+            if calibrator is not None:
+                row.append(f'{c.get("probability", 0):.2f}')
+            row += [f'[{col}]{c["verdict"]}[/{col}]', (c['nearest'] or '')[:40]]
+            t.add_row(*row)
+        console.print(t)
+
+        top_c = res['candidates'][0]
+        if top_c['shared'] and top_c['verdict'] != 'none':
+            shared = ', '.join(f'{s["feature"]}={s["value"]}' for s in top_c['shared'][:4])
+            console.print(f'  [dim]shared with {top_c["uploader"]}: {shared}[/dim]')
+        console.print()
+
+
+# ── fetch-distros ───────────────────────────────────────────────────────────
+
+@main.command('fetch-distros')
+@click.option('--projects', default=None,
+              help='Comma-separated distro names. Omit for all built-in (debian,ubuntu,kali,fedora).')
+@click.option('--limit', default=15, show_default=True,
+              help='Max torrents to fetch per project.')
+@click.option('--output', '-o', default='distros', show_default=True,
+              help='Directory to save torrents into <output>/<project>/')
+@click.option('--labels-out', default='labels.json', show_default=True,
+              help='Path for the output labels JSON.')
+def fetch_distros(projects: str | None, limit: int, output: str, labels_out: str) -> None:
+    """Download labeled .torrent files from Linux-distro projects.
+
+    A real-world corpus with genuine toolchain variance: each distribution
+    generates torrents with its own software, key ordering, trackers and
+    naming. The project name is a perfect ground-truth uploader label. Only
+    metadata (.torrent) is fetched — never the ISO payloads.
+
+    \b
+    Example:
+      torrent-fp fetch-distros --limit 12
+      torrent-fp ingest distros --labels labels.json
+      torrent-fp validate features.json --labels labels.json
+    """
+    from .labeling import DISTRO_LISTINGS, fetch_distro_torrents, build_labels
+
+    if projects:
+        wanted = [p.strip().lower() for p in projects.split(',') if p.strip()]
+        unknown = [p for p in wanted if p not in DISTRO_LISTINGS]
+        if unknown:
+            console.print(f'[red]Unknown projects: {", ".join(unknown)}. '
+                          f'Known: {", ".join(DISTRO_LISTINGS)}[/red]')
+            sys.exit(1)
+    else:
+        wanted = list(DISTRO_LISTINGS)
+
+    out_dir = Path(output)
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    console.print(f'Fetching up to {limit} torrents each from {len(wanted)} projects…')
+    total = 0
+    for project in track(wanted, description='Downloading…'):
+        paths = fetch_distro_torrents(project, DISTRO_LISTINGS[project], out_dir, limit=limit)
+        console.print(f'  {project}: {len(paths)} torrents')
+        total += len(paths)
+
+    if total == 0:
+        console.print('[red]No torrents downloaded — check network reachability.[/red]')
+        sys.exit(1)
+
+    console.print('\nBuilding labels index…')
+    labels = build_labels(out_dir)
+    Path(labels_out).write_text(json.dumps(labels, indent=2))
+
+    console.print(f'\n[green]Done.[/green] {total} torrents, {len(labels)} labeled entries → {labels_out}')
+    console.print('\n[bold]Next steps:[/bold]')
+    console.print(f'  torrent-fp ingest {output} --labels {labels_out}')
+    console.print(f'  torrent-fp validate features.json --labels {labels_out}')
+
+
+# ── fetch-nyaa ──────────────────────────────────────────────────────────────
+
+@main.command('fetch-nyaa')
+@click.option('--groups', default=None,
+              help='Comma-separated nyaa submitter names. Omit for built-in set.')
+@click.option('--limit', default=15, show_default=True,
+              help='Max torrents to fetch per group.')
+@click.option('--output', '-o', default='nyaa', show_default=True,
+              help='Directory to save torrents into <output>/<group>/')
+@click.option('--labels-out', default='labels.json', show_default=True,
+              help='Path for the output labels JSON.')
+def fetch_nyaa(groups: str | None, limit: int, output: str, labels_out: str) -> None:
+    """Download labeled .torrent files from nyaa.si release groups.
+
+    A real-world corpus with full .torrent metadata (created-by, trackers, key
+    ordering) and a meaningful packager label: each submitter is a distinct
+    release group with its own toolchain. The submitter name is the ground-truth
+    uploader label. Only .torrent metadata is fetched — never media payloads.
+
+    \b
+    Example:
+      torrent-fp fetch-nyaa --limit 15
+      torrent-fp ingest nyaa --labels labels.json
+      torrent-fp validate features.json --labels labels.json
+    """
+    from .labeling import NYAA_GROUPS, fetch_nyaa_torrents, build_labels
+
+    wanted = [g.strip() for g in groups.split(',') if g.strip()] if groups else list(NYAA_GROUPS)
+
+    out_dir = Path(output)
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    console.print(f'Fetching up to {limit} torrents each from {len(wanted)} groups…')
+    total = 0
+    for group in track(wanted, description='Downloading…'):
+        paths = fetch_nyaa_torrents(group, out_dir, limit=limit)
+        console.print(f'  {group}: {len(paths)} torrents')
+        total += len(paths)
+
+    if total == 0:
+        console.print('[red]No torrents downloaded — check network reachability.[/red]')
+        sys.exit(1)
 
     console.print('\nBuilding labels index…')
     labels = build_labels(out_dir)
