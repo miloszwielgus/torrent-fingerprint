@@ -222,3 +222,124 @@ def test_explain_pair_has_matches_and_diverging():
     rows = explain_pair(feat1, feat2, idf)
     assert any(r['match'] for r in rows)
     assert any(not r['match'] for r in rows)
+
+
+# --- provenance ---
+
+def test_provenance_original():
+    from torrent_fp.provenance import classify_provenance, ORIGINAL
+    feat = extract_all(_make_record())  # has created by + announce + creation date
+    assert classify_provenance(feat) == ORIGINAL
+
+
+def test_provenance_reindexed_nyaa():
+    from torrent_fp.provenance import classify_provenance, REINDEXED, trusted_zones
+    feat = extract_all(_make_record({b'created by': b'NyaaV2'}))
+    assert classify_provenance(feat) == REINDEXED
+    assert trusted_zones(REINDEXED) == {'inner'}
+
+
+def test_provenance_magnet_recovered():
+    from torrent_fp.provenance import classify_provenance, MAGNET_RECOVERED
+    # strip every outer-zone field → consistent with a magnet/DHT recovery
+    feat = extract_all(_make_record({
+        b'created by': None, b'announce': None, b'announce-list': None,
+        b'comment': None, b'creation date': None,
+    }))
+    assert classify_provenance(feat) == MAGNET_RECOVERED
+
+
+def test_zone_filtering_drops_outer():
+    from torrent_fp.provenance import trusted_features, zone_of
+    feat = extract_all(_make_record({b'created by': b'NyaaV2'}))  # reindexed → inner only
+    kept = trusted_features(feat)
+    assert 'created_by_tool' not in kept            # outer dropped
+    assert 'separator' in kept or 'piece_length_log2' in kept  # inner kept
+    assert all(zone_of(k) != 'outer' for k in kept)
+
+
+# --- attribution ---
+
+def _ref_corpus():
+    specs = [('ToolA', b'udp://a.example:1'), ('ToolB', b'udp://b.example:2'),
+             ('ToolC', b'udp://c.example:3'), ('ToolD', b'udp://d.example:4'),
+             ('ToolE', b'udp://e.example:5'), ('ToolF', b'udp://f.example:6')]
+    feats, labels, names = [], [], []
+    for tool, ann in specs:
+        r = _make_record({b'created by': tool.encode(), b'announce': ann})
+        feats.append(extract_all(r)); labels.append(tool); names.append(tool)
+    return feats, labels, names
+
+
+def test_attribute_matches_known_uploader():
+    from torrent_fp.attribution import attribute
+    feats, labels, names = _ref_corpus()
+    q = extract_all(_make_record({b'created by': b'ToolA', b'announce': b'udp://a.example:1'}))
+    res = attribute(q, feats, labels, names, top_n=3)
+    assert res['provenance'] == 'original'
+    assert res['candidates'][0]['uploader'] == 'ToolA'
+    assert res['candidates'][0]['verdict'] in ('strong', 'possible')
+
+
+def test_attribute_open_set_abstains():
+    from torrent_fp.attribution import attribute
+    feats, labels, names = _ref_corpus()
+    # a query whose fingerprint matches none of the known uploaders: shares only
+    # generic features, so attribution must abstain rather than pick the nearest.
+    q = extract_all(_make_record({b'created by': b'TotallyUniqueZZ', b'announce': b'udp://zz.unique:9'}))
+    res = attribute(q, feats, labels, names, top_n=3)
+    assert all(c['verdict'] == 'none' for c in res['candidates'])
+
+
+# --- triage CLI ---
+
+def test_triage_cli_dedup_and_signatures(tmp_path):
+    import json
+    from click.testing import CliRunner
+    from torrent_fp.cli import main
+
+    # 2 byte-identical re-posts of packager A + one distinct packager B
+    recs = []
+    a = _make_record({b'created by': b'ToolA', b'announce': b'udp://a.x:1'})
+    fa = extract_all(a)
+    for i in range(2):
+        recs.append({'path': f'a{i}', 'info_hash': a.info_hash, 'name': f'a{i}', 'features': fa})
+    b = _make_record({b'created by': b'ToolB', b'announce': b'udp://b.x:2',
+                      b'info': {b'name': b'Other', b'piece length': 262144,
+                                b'pieces': b'\x00' * 20, b'length': 1}})
+    recs.append({'path': 'b', 'info_hash': b.info_hash, 'name': 'b', 'features': extract_all(b)})
+
+    fpath = tmp_path / 'f.json'
+    fpath.write_text(json.dumps({'torrents': recs}))
+    out = CliRunner().invoke(main, ['triage', str(fpath)])
+    assert out.exit_code == 0
+    assert '2 distinct info-hashes' in out.output       # the two A re-posts collapsed
+    assert 'packaging signatures' in out.output
+
+
+# --- calibration ---
+
+def _calib_corpus():
+    feats, labels = [], []
+    for tool, ann in [('A', b'udp://a:1'), ('B', b'udp://b:2'), ('C', b'udp://c:3')]:
+        for k in range(3):
+            r = _make_record({b'created by': tool.encode(), b'announce': ann,
+                              b'info': {b'name': f'{tool}_rel_{k}'.encode(),
+                                        b'piece length': 262144, b'pieces': b'\x00' * 20,
+                                        b'length': 100 + k}})
+            feats.append(extract_all(r)); labels.append(tool)
+    return feats, labels
+
+
+def test_calibrator_ranks_true_uploader_highest():
+    from torrent_fp.attribution import fit_calibrator, attribute
+    feats, labels = _calib_corpus()
+    cal = fit_calibrator(feats, labels)
+    assert cal is not None and hasattr(cal, 'coef_')
+    q = extract_all(_make_record({b'created by': b'A', b'announce': b'udp://a:1',
+                                  b'info': {b'name': b'A_rel_9', b'piece length': 262144,
+                                            b'pieces': b'\x00' * 20, b'length': 999}}))
+    res = attribute(q, feats, labels, top_n=3, calibrator=cal)
+    by = {c['uploader']: c['probability'] for c in res['candidates']}
+    assert 'probability' in res['candidates'][0]
+    assert by['A'] == max(by.values())
