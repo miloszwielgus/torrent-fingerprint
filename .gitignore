@@ -10,3 +10,7 @@ features.json
 clusters.json
 *.csv
 .DS_Store
+
+# Demo corpus is fetched/regenerable data — ignore all of it except the plan
+demo/*
+!demo/DEMO.md
